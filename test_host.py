@@ -25,12 +25,14 @@ def bridge():
     lua.execute(b"""
         local ffi = require('ffi')
         script = {}
+        sim_state = {carsCount=2, raceSessionType=3, currentSessionIndex=1}
+        function setReplay(on) sim_state.isReplayActive = on end
         ac = {
             writeMemoryMappedFile = function(name, layout)
                 buffer = ffi.new('struct { ' .. layout .. ' }')
                 return buffer
             end,
-            getSim = function() return {carsCount=2, raceSessionType=3, currentSessionIndex=1} end,
+            getSim = function() return sim_state end,
             getTrackID = function() return 'monza' end,
             getTrackLayout = function() return '' end,
             getDriverName = function(i) return 'Driver '..i end,
@@ -50,7 +52,7 @@ def bridge():
         end
     """)
     lua.execute((Path(__file__).parent / 'apps/lua/DriverSpectator/DriverSpectator.lua').read_bytes())
-    return lua.globals().sample
+    return lua.globals().sample, lua.globals().setReplay
 
 
 async def join(port, password):
@@ -62,8 +64,16 @@ async def join(port, password):
     return writer, (await reader.readexactly(size))[0]
 
 
+async def http_info(port):
+    reader, writer = await asyncio.open_connection('127.0.0.1', port)
+    writer.write(b'GET /INFO HTTP/1.0\r\n\r\n')
+    info = json.loads((await reader.read()).split(b'\r\n\r\n')[1])
+    writer.close()
+    return info
+
+
 async def main():
-    sample = bridge()
+    sample, set_replay = bridge()
     host.MAPPING += '.test.' + str(os.getpid())
     port, http = unused_port(), unused_port()
     stop = threading.Event()
@@ -74,11 +84,8 @@ async def main():
             await asyncio.wait_for(ready.wait(), 3)
             mapping[:] = sample()
             await asyncio.sleep(0.1)
-            reader, writer = await asyncio.open_connection('127.0.0.1', http)
-            writer.write(b'GET /INFO HTTP/1.0\r\n\r\n')
-            info = json.loads((await reader.read()).split(b'\r\n\r\n')[1])
+            info = await http_info(http)
             assert info['pass'] and info['clients'] == 2 and info['track'].endswith('monza')
-            writer.close()
             for password in ('', 'abc123x', 'no'):
                 writer, result = await join(port, password)
                 assert result == 0x3c
@@ -103,6 +110,25 @@ async def main():
                     if packet[0] == 0x46:
                         seen[packet[1]] = mirror.POSITION_OUT.unpack(packet)[5]
                 assert seen == {0: 10.0, 2: 11.0}, seen
+                # The driver opens a replay: the session and the watcher stay, and no positions go out.
+                set_replay(True)
+                for _ in range(5):
+                    mapping[:] = sample()
+                    await asyncio.sleep(0.04)
+                info = await http_info(http)
+                assert info['clients'] == 2 and info['track'].endswith('monza'), info
+                while True:
+                    try:
+                        packet = await asyncio.wait_for(loop.sock_recv(sock, 500), 0.2)
+                    except asyncio.TimeoutError:
+                        break
+                    assert packet[0] != 0x46, 'a position was sent during a replay'
+                    if packet[0] == 0xf9:
+                        sock.send(b'\xf8' + packet[1:5] + struct.pack('<I', 5000))
+                set_replay(False)
+                mapping[:] = sample()
+                while (await loop.sock_recv(sock, 500))[0] != 0x46:
+                    pass
             writer.close()
         finally:
             stop.set()
@@ -120,7 +146,7 @@ async def main():
         finally:
             stop.set()
             await task
-    print('Lua bridge, Windows mapping, HTTP, private/public join, position stream and restart passed')
+    print('Lua bridge, Windows mapping, HTTP, private/public join, position stream, replay pause and restart passed')
 
 
 if __name__ == '__main__':

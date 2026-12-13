@@ -90,6 +90,10 @@ class DriverMirror(mirror.Mirror):
 
     def update(self, frame):
         _, count, kind, session_index = HEADER.unpack_from(frame)
+        if count < 0:
+            # The driver is watching a replay: keep the session and its watchers, send nothing until live
+            # data comes back. read() has already counted this heartbeat against the four-second timeout.
+            return
         track, layout = text(frame, 0), text(frame, 1)
         if not 1 <= count <= 64 or not track:
             self.reset()

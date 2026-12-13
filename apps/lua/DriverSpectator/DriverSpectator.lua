@@ -56,7 +56,14 @@ function script.update(dt)
   local nextFrame = shared.sequence - shared.sequence % 2 + 2
   shared.sequence = nextFrame - 1
   local count = math.min(64, sim.carsCount)
-  if sim.isReplayActive or sim.isInMainMenu then count = 0 end
+  -- The pause menu changes nothing online: the cars keep racing and their states stay live.
+  -- A replay shows recorded positions, so only a heartbeat goes out: a negative count tells the host
+  -- to keep the session and its watchers and wait for live data.
+  if sim.isReplayActive then
+    shared.count = -count
+    shared.sequence = nextFrame
+    return
+  end
   local metadata = refresh <= 0 or count ~= shared.count or sim.currentSessionIndex ~= shared.sessionIndex
   if metadata then
     put(0, ac.getTrackID())
@@ -69,6 +76,10 @@ function script.update(dt)
 end
 
 function script.windowMain()
-  ui.text('Live feed on this PC: ' .. shared.count .. ' cars')
+  if shared.count < 0 then
+    ui.text('Replay: live feed paused, watchers stay connected')
+  else
+    ui.text('Live feed on this PC: ' .. shared.count .. ' cars')
+  end
   ui.textWrapped('Start or stop sharing in the Driver Spectator desktop app.')
 end
